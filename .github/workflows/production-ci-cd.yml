@@ -29,11 +29,20 @@ jobs:
       - name: Install Python backend dependencies
         run: pip install -r python_ai/requirements.txt
 
-      - name: Run Academic System, Security Isolation & 5-Feature QA Suites
-        run: |
-          python python_ai/test_system.py
-          python python_ai/test_security_isolation.py
-          python python_ai/test_five_features_upgrade.py
+      - name: Run Academic System & AST Gate Tests
+        env:
+          PYTHONPATH: .
+        run: python -u python_ai/test_system.py
+
+      - name: Run Multi-User Security & Isolation Tests
+        env:
+          PYTHONPATH: .
+        run: python -u python_ai/test_security_isolation.py
+
+      - name: Run 5-Feature Academic Upgrade Tests
+        env:
+          PYTHONPATH: .
+        run: python -u python_ai/test_five_features_upgrade.py
 
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
