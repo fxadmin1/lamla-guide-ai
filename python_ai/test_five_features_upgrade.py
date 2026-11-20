@@ -12,6 +12,10 @@ import os
 import re
 import sys
 
+# Ensure deterministic offline test execution for CI/CD runners
+os.environ["LAMLA_OFFLINE_AUTH"] = "true"
+os.environ["LAMLA_OFFLINE_AI"] = "true"
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from python_ai.ai_engine import PythonAIEngine

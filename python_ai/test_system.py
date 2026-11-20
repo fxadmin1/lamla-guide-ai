@@ -13,10 +13,15 @@ Tests:
 """
 
 import sys
+import os
 import io
 import json
 import asyncio
 from pathlib import Path
+
+# Ensure deterministic offline sandbox execution for CI/CD test runners
+os.environ["LAMLA_OFFLINE_AUTH"] = "true"
+os.environ["LAMLA_OFFLINE_AI"] = "true"
 
 # Fix stdout encoding for Windows
 if hasattr(sys.stdout, "reconfigure"):
