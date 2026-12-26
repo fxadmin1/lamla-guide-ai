@@ -38,6 +38,7 @@ All migrations are non-destructive (`IF NOT EXISTS`, zero table resets, 100% stu
 6. `20261013_class_groups_and_collaboration.sql` — Study circles & live group quizzes.
 7. `20261013_exam_tracker_and_collaboration_refinement.sql` — Exam readiness & `session_tutor_messages`.
 8. `20261106_academic_engine_and_rls_verification.sql` — Ensures all 8 quiz formats (`mcq`, `multiple_select`, `assertion_reasoning`, `true_false`, `matching`, `fill_in_the_blank`, `short_answer`, `application`, `mixed`), optional metadata columns, composite ownership indexes, and strict RLS across every multi-user table.
+9. `20261225_quiz_question_attempts_adaptive_learning.sql` — Non-destructive per-question topic attempt tracking (`quiz_question_attempts`) with strict `user_id` RLS and indexes (safe to run in Supabase SQL Editor without altering existing `quiz_attempts`).
 
 ---
 
@@ -45,7 +46,8 @@ All migrations are non-destructive (`IF NOT EXISTS`, zero table resets, 100% stu
 
 | Version | Commit | Date (UTC) | Scope & Verification Status |
 | :--- | :--- | :--- | :--- |
-| **`2.4.1`** | `5a3bbd2` (`HEAD`) | `2026-11-20` | **VERIFIED LIVE ON PRODUCTION (`https://lamla-guide-ai.onrender.com`)**. GitHub Actions CI/CD run `#4` (`44756245390`) passed 100% on Ubuntu Linux (Python 3.11 tests + TypeScript + Next.js build). Render Docker auto-deployed and booted live container `5a3bbd20b12c` with Next.js build `CnrTyoBi4mTgTwre-4luS` and PWA cache `lamla-cache-v4-20261106`. |
+| **`2.5.0`** | `8dee416` (`HEAD`) | `2026-12-26` | **VERIFIED LIVE ON PRODUCTION (`https://lamla-guide-ai.onrender.com`)**. GitHub Actions CI/CD run `51870360314` passed 100% (`conclusion: success`). Live Render container `8dee4161e665` (Next.js build `yj1Nu63bNAQHQOaxnailI`, PWA cache `lamla-cache-v5-20261225`) passed all 7 live checks. Adds honest `/api/provider-status` diagnostics, leaked-key HTTP 403 detection, `GROQ_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY` failover, Pollinations HTTP 402 retry-window pacing, sequential batching without dedicated keys, `user_id` propagation across all LLM calls, adaptive weak-topic quiz endpoints + Study/Exam mode UI, Summary reading time/export/topic jump nav, Notes Core-vs-Supplementary visual hierarchy. **External action required:** live Render has `0` LLM API keys configured (and local `.env.local` Gemini key is HTTP 403 leaked) — add a fresh key in Render Environment to restore full frontier reasoning. |
+| `2.4.1` | `5a3bbd2` | `2026-11-20` | **VERIFIED LIVE ON PRODUCTION**. GitHub Actions CI/CD run `#4` (`44756245390`) passed 100%. Render Docker auto-deployed container `5a3bbd20b12c` with Next.js build `CnrTyoBi4mTgTwre-4luS` and PWA cache `lamla-cache-v4-20261106`. |
 | `2.4.0` | `f4da2c8` | `2026-11-06` | Production synchronization suite (`/api/version`, `/health` commit telemetry, Docker 512MB/low-memory build hardening, secret removal from `Dockerfile`, GitHub Actions `production-ci-cd.yml`, `verify_production_live.py`, non-destructive SQL migration `20261106`). |
 | `2.3.1` | `6ae9e65` | `2026-11-06` | Frontend summary table-to-bullet sanitizer, textbook topic heading sanitizer, flashcard deck replacement, auth header fix on Smart Drill, Untimed quiz fix, PWA `lamla-cache-v4-20261106`. |
 | `2.3.0` | `858d168` | `2026-11-06` | 5-feature academic intelligence upgrade (Summary, Detailed Notes, Flashcards, 8-format Quizzes, 8-step YouTube Curator). |
@@ -60,5 +62,5 @@ All migrations are non-destructive (`IF NOT EXISTS`, zero table resets, 100% stu
 Run at any time to verify both **infrastructure health** and **exact version/commit synchronization** on the live domain:
 
 ```bash
-python python_ai/verify_production_live.py --url https://lamla-guide-ai.onrender.com --expected-version 2.4.0
+python python_ai/verify_production_live.py --url https://lamla-guide-ai.onrender.com --expected-version 2.5.0
 ```
