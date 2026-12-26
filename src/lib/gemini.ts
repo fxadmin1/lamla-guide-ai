@@ -160,12 +160,22 @@ export async function callGemini(
         });
 
         if (!response.ok) {
+          let errBody = "";
+          try {
+            errBody = await response.text();
+          } catch {}
           if (response.status === 404) {
             deadGeminiModels.add(model);
             continue;
           }
           if (response.status === 400 || response.status === 401 || response.status === 403) {
-            keyCooldownUntil.set(apiKey, Date.now() + 30 * 60 * 1000);
+            const isLeaked = /leaked/i.test(errBody);
+            console.error(
+              isLeaked
+                ? `[LAMLA AI] GEMINI_API_KEY reported as leaked/revoked (HTTP ${response.status}). Rotate GEMINI_API_KEY immediately.`
+                : `[LAMLA AI] Gemini API rejected (${response.status}) on ${model}.`
+            );
+            keyCooldownUntil.set(apiKey, Date.now() + (isLeaked ? 60 : 15) * 60 * 1000);
             break;
           }
           if (response.status === 429) {
@@ -188,7 +198,45 @@ export async function callGemini(
     }
   }
 
-  // Zero-credit-exhaustion cloud fallback for text prompts with 20s timeout & short 15s cooldown
+  // Optional OpenAI-compatible dedicated providers (Groq -> OpenRouter -> OpenAI)
+  if (typeof promptOrParts === "string") {
+    const compatProviders: Array<{ label: string; url: string; key: string | undefined; model: string }> = [
+      { label: "Groq", url: "https://api.groq.com/openai/v1/chat/completions", key: process.env["GROQ_API_KEY"], model: "llama-3.3-70b-versatile" },
+      { label: "OpenRouter", url: "https://openrouter.ai/api/v1/chat/completions", key: process.env["OPENROUTER_API_KEY"], model: "google/gemini-2.5-flash" },
+      { label: "OpenAI", url: "https://api.openai.com/v1/chat/completions", key: process.env["OPENAI_API_KEY"], model: "gpt-4o-mini" },
+    ];
+    for (const p of compatProviders) {
+      if (!p.key?.trim()) continue;
+      try {
+        const res = await fetch(p.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${p.key.trim()}`,
+          },
+          body: JSON.stringify({
+            model: p.model,
+            messages: [
+              ...(options.systemPrompt ? [{ role: "system", content: options.systemPrompt }] : []),
+              { role: "user", content: promptOrParts.slice(0, 24000) },
+            ],
+            temperature: options.temperature ?? 0.3,
+            ...(options.responseMimeType === "application/json" ? { response_format: { type: "json_object" } } : {}),
+          }),
+          signal: AbortSignal.timeout(25000),
+        });
+        if (res.ok) {
+          const d = await res.json();
+          const msg = d?.choices?.[0]?.message?.content;
+          if (msg) return msg;
+        }
+      } catch (e: any) {
+        console.warn(`[LAMLA AI] ${p.label} direct fallback failed:`, e?.message || e);
+      }
+    }
+  }
+
+  // Zero-credit-exhaustion cloud fallback for text prompts (respects HTTP 402 retry window)
   if (typeof promptOrParts === "string" && Date.now() >= freeCloudCooldownUntil) {
     try {
       const sys =
@@ -210,7 +258,7 @@ export async function callGemini(
             ? { response_format: { type: "json_object" } }
             : {}),
         }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(24000),
       });
       if (fbRes.ok) {
         const rawText = (await fbRes.text()).trim();
@@ -224,8 +272,15 @@ export async function callGemini(
           }
         }
         if (rawText && rawText.length > 10) return rawText;
+      } else if (fbRes.status === 402 || fbRes.status === 429) {
+        const bodyTxt = await fbRes.text().catch(() => "");
+        const mRetry = bodyTxt.match(/retry\s+after\s+(\d+)\s*s/i);
+        const retrySec = mRetry ? Math.min(120, Math.max(10, parseInt(mRetry[1], 10))) : 45;
+        freeCloudCooldownUntil = Date.now() + retrySec * 1000;
+        console.warn(`[LAMLA AI] Pollinations free fallback rate-limited (HTTP ${fbRes.status}), retrying after ${retrySec}s.`);
+      } else {
+        freeCloudCooldownUntil = Date.now() + 15 * 1000;
       }
-      freeCloudCooldownUntil = Date.now() + 15 * 1000;
     } catch {
       freeCloudCooldownUntil = Date.now() + 15 * 1000;
     }

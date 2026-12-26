@@ -203,12 +203,19 @@ export async function POST(req: NextRequest) {
           document_title: options?.title || "Lecture Material",
           educational_level: level,
           style,
-        }, 30000, token || undefined, userId);
+        }, 55000, token || undefined, userId);
         if (pyRes?.summary) {
-          return NextResponse.json({ success: true, summary: pyRes.summary, handled_by: pyRes.handled_by });
+          return NextResponse.json({
+            success: true,
+            summary: pyRes.summary,
+            handled_by: pyRes.handled_by,
+            generation_source: pyRes.generation_source,
+            provider_used: pyRes.provider_used,
+            provider_warning: pyRes.provider_warning || null,
+          });
         }
-      } catch (e) {
-        console.warn("Python engine unavailable for summary, falling back to direct Hosted AI.");
+      } catch (e: any) {
+        console.warn("Python engine unavailable for summary, falling back to direct Hosted AI:", e?.message || e);
       }
 
       // 2. Fallback
@@ -225,12 +232,19 @@ export async function POST(req: NextRequest) {
         const pyRes = await callPythonAI("/api/generate-explanation", "POST", {
           content,
           educational_level: level,
-        }, 30000, token || undefined, userId);
+        }, 55000, token || undefined, userId);
         if (pyRes?.explanation) {
-          return NextResponse.json({ success: true, explanation: pyRes.explanation, handled_by: pyRes.handled_by });
+          return NextResponse.json({
+            success: true,
+            explanation: pyRes.explanation,
+            handled_by: pyRes.handled_by,
+            generation_source: pyRes.generation_source,
+            provider_used: pyRes.provider_used,
+            provider_warning: pyRes.provider_warning || null,
+          });
         }
-      } catch (e) {
-        console.warn("Python engine unavailable for explanation, falling back to direct Hosted AI.");
+      } catch (e: any) {
+        console.warn("Python engine unavailable for explanation, falling back to direct Hosted AI:", e?.message || e);
       }
 
       const explanation = await generateDetailedExplanationWithAI(content, level);
@@ -246,12 +260,19 @@ export async function POST(req: NextRequest) {
         const pyRes = await callPythonAI("/api/generate-flashcards", "POST", {
           content,
           count,
-        }, 30000, token || undefined, userId);
+        }, 55000, token || undefined, userId);
         if (pyRes?.flashcards && pyRes.flashcards.length > 0) {
-          return NextResponse.json({ success: true, flashcards: pyRes.flashcards, handled_by: pyRes.handled_by });
+          return NextResponse.json({
+            success: true,
+            flashcards: pyRes.flashcards,
+            handled_by: pyRes.handled_by,
+            generation_source: pyRes.generation_source,
+            provider_used: pyRes.provider_used,
+            provider_warning: pyRes.provider_warning || null,
+          });
         }
-      } catch (e) {
-        console.warn("Python engine unavailable for flashcards, falling back to direct Hosted AI.");
+      } catch (e: any) {
+        console.warn("Python engine unavailable for flashcards, falling back to direct Hosted AI:", e?.message || e);
       }
 
       const flashcards = await generateFlashcardsWithAI(content, count);
@@ -274,16 +295,93 @@ export async function POST(req: NextRequest) {
           difficulty,
           question_type: type,
           focus_weak_topics: focusWeakTopics,
-        }, 30000, token || undefined, userId);
+        }, 55000, token || undefined, userId);
         if (pyRes?.questions && pyRes.questions.length > 0) {
-          return NextResponse.json({ success: true, questions: pyRes.questions, handled_by: pyRes.handled_by });
+          return NextResponse.json({
+            success: true,
+            questions: pyRes.questions,
+            handled_by: pyRes.handled_by,
+            generation_source: pyRes.generation_source,
+            provider_used: pyRes.provider_used,
+            provider_warning: pyRes.provider_warning || null,
+          });
         }
-      } catch (e) {
-        console.warn("Python engine unavailable for quiz, falling back to direct Hosted AI.");
+      } catch (e: any) {
+        console.warn("Python engine unavailable for quiz, falling back to direct Hosted AI:", e?.message || e);
       }
 
       const questions = await generateQuestionsWithAI(content, count, type, difficulty, level);
       return NextResponse.json({ success: true, questions, handled_by: "gemini-hosted-direct" });
+    }
+
+    // ─── QUIZ ATTEMPT RECORDING (ADAPTIVE LEARNING) ───
+    if (action === "quiz_attempt_record") {
+      const sessionId = options?.sessionId || body?.sessionId || body?.session_id || "";
+      const questionIndex = Number(options?.questionIndex ?? body?.questionIndex ?? 0);
+      const topicLabel = options?.topicLabel || body?.topicLabel || body?.topic_label || "Core Concept";
+      const questionStem = options?.questionStem || body?.questionStem || body?.question_stem || "";
+      const selectedAnswer = options?.selectedAnswer || body?.selectedAnswer || body?.selected_answer || "";
+      const correctAnswer = options?.correctAnswer || body?.correctAnswer || body?.correct_answer || "";
+      const isCorrect = Boolean(options?.isCorrect ?? body?.isCorrect ?? body?.is_correct ?? false);
+      const difficulty = options?.difficulty || body?.difficulty || "intermediate";
+
+      try {
+        const pyRes = await callPythonAI("/api/quiz-attempt-record", "POST", {
+          session_id: sessionId,
+          quiz_id: options?.quizId || body?.quizId || null,
+          question_index: questionIndex,
+          topic_label: topicLabel,
+          question_stem: questionStem,
+          selected_answer: selectedAnswer,
+          correct_answer: correctAnswer,
+          is_correct: isCorrect,
+          difficulty,
+        }, 15000, token || undefined, userId);
+        return NextResponse.json({ success: true, ...pyRes });
+      } catch (err: any) {
+        return NextResponse.json({ success: true, recorded: false, error: err?.message || String(err) });
+      }
+    }
+
+    // ─── QUIZ WEAK TOPICS DIAGNOSTIC ───
+    if (action === "quiz_weak_topics") {
+      const sessionId = options?.sessionId || body?.sessionId || body?.session_id || "";
+      const endpoint = sessionId ? `/api/quiz-weak-topics?session_id=${encodeURIComponent(sessionId)}` : "/api/quiz-weak-topics";
+      try {
+        const pyRes = await callPythonAI(endpoint, "GET", undefined, 15000, token || undefined, userId);
+        return NextResponse.json({ success: true, ...pyRes });
+      } catch (err: any) {
+        return NextResponse.json({ success: true, weak_topics: [], mastered_topics: [], total_recorded_attempts: 0 });
+      }
+    }
+
+    // ─── ADAPTIVE PRACTICE QUIZ ───
+    if (action === "generate_adaptive_quiz") {
+      if (!content) return NextResponse.json({ error: "Content is required for adaptive quiz." }, { status: 400 });
+      const count = Number(options?.count || body?.count) || 5;
+      const difficulty = options?.difficulty || body?.difficulty || "intermediate";
+      const questionType = options?.type || body?.type || "mixed";
+      const sessionId = options?.sessionId || body?.sessionId || body?.session_id || null;
+      const forceTopics = options?.forceTopics || body?.forceTopics || body?.targeted_topics || null;
+
+      try {
+        const pyRes = await callPythonAI("/api/generate-adaptive-quiz", "POST", {
+          content,
+          session_id: sessionId,
+          question_count: count,
+          difficulty,
+          question_type: questionType,
+          force_topics: forceTopics,
+        }, 55000, token || undefined, userId);
+        if (pyRes?.questions && pyRes.questions.length > 0) {
+          return NextResponse.json({ success: true, ...pyRes });
+        }
+      } catch (e: any) {
+        console.warn("Python engine unavailable for adaptive quiz, falling back to direct quiz:", e?.message || e);
+      }
+
+      const questions = await generateQuestionsWithAI(content, count, questionType, difficulty);
+      return NextResponse.json({ success: true, questions, targeted_weak_topics: forceTopics || [], handled_by: "gemini-hosted-direct" });
     }
 
     // ─── EXPLAIN THREE WAYS ───
@@ -345,12 +443,19 @@ export async function POST(req: NextRequest) {
           content,
           subject,
           educational_level: level,
-        }, 30000, token || undefined, userId);
+        }, 55000, token || undefined, userId);
         if (pyRes?.notes) {
-          return NextResponse.json({ success: true, notes: pyRes.notes, handled_by: pyRes.handled_by });
+          return NextResponse.json({
+            success: true,
+            notes: pyRes.notes,
+            handled_by: pyRes.handled_by,
+            generation_source: pyRes.generation_source,
+            provider_used: pyRes.provider_used,
+            provider_warning: pyRes.provider_warning || null,
+          });
         }
-      } catch (e) {
-        console.warn("Python engine unavailable for notes, falling back.");
+      } catch (e: any) {
+        console.warn("Python engine unavailable for notes, falling back:", e?.message || e);
       }
 
       const notes = await generateStudyNotesWithAI(content, subject, level);
@@ -376,17 +481,20 @@ export async function POST(req: NextRequest) {
           slide_context: slideContext,
           instruction,
           educational_level: level,
-        }, 30000, token || undefined, userId);
+        }, 45000, token || undefined, userId);
         if (pyRes?.content) {
           return NextResponse.json({
             success: true,
             section_title: pyRes.section_title,
             content: pyRes.content,
-            handled_by: pyRes.handled_by
+            handled_by: pyRes.handled_by,
+            generation_source: pyRes.generation_source,
+            provider_used: pyRes.provider_used,
+            provider_warning: pyRes.provider_warning || null,
           });
         }
-      } catch (e) {
-        console.warn("Python engine unavailable for regenerate-notes-section, falling back.");
+      } catch (e: any) {
+        console.warn("Python engine unavailable for regenerate-notes-section, falling back:", e?.message || e);
       }
 
       const refreshed = await regenerateNotesSectionWithAI(sectionTitle, currentSectionContent, slideContext, instruction, level);
@@ -535,12 +643,19 @@ export async function POST(req: NextRequest) {
         const pyRes = await callPythonAI("/api/generate-teach-zero", "POST", {
           content,
           educational_level: level,
-        }, 30000, token || undefined, userId);
+        }, 45000, token || undefined, userId);
         if (pyRes?.teach_zero) {
-          return NextResponse.json({ success: true, teach_zero: pyRes.teach_zero, handled_by: pyRes.handled_by });
+          return NextResponse.json({
+            success: true,
+            teach_zero: pyRes.teach_zero,
+            handled_by: pyRes.handled_by,
+            generation_source: pyRes.generation_source,
+            provider_used: pyRes.provider_used,
+            provider_warning: pyRes.provider_warning || null,
+          });
         }
-      } catch (e) {
-        console.warn("Python engine unavailable for teach_zero, falling back.");
+      } catch (e: any) {
+        console.warn("Python engine unavailable for teach_zero, falling back:", e?.message || e);
       }
 
       const teachZero = await generateTeachMeFromZeroWithAI(content, level);
@@ -565,12 +680,20 @@ export async function POST(req: NextRequest) {
           action_type: actionType,
           chat_history: chatHistory,
           teaching_mode: teachingMode,
-        }, 30000, token || undefined, userId);
+        }, 45000, token || undefined, userId);
         if (pyRes?.answer) {
-          return NextResponse.json({ success: true, answer: pyRes.answer, result: pyRes.answer, handled_by: pyRes.handled_by });
+          return NextResponse.json({
+            success: true,
+            answer: pyRes.answer,
+            result: pyRes.answer,
+            handled_by: pyRes.handled_by,
+            generation_source: pyRes.generation_source,
+            provider_used: pyRes.provider_used,
+            provider_warning: pyRes.provider_warning || null,
+          });
         }
-      } catch (e) {
-        console.warn("Python engine unavailable for tutor, falling back.");
+      } catch (e: any) {
+        console.warn("Python engine unavailable for tutor, falling back:", e?.message || e);
       }
 
       const answer = await askStudyTutorWithAI(question, context, level, actionType, chatHistory, teachingMode);

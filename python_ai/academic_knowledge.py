@@ -185,6 +185,9 @@ class AcademicKnowledgeRepresentation:
     coverage: ExtractionCoverage = field(default_factory=lambda: ExtractionCoverage(0, 0))
     administrative_filtered: List[str] = field(default_factory=list)
     high_yield_exam_targets: List[str] = field(default_factory=list)
+    document_complexity_score: float = 5.0
+    estimated_study_minutes: int = 15
+    key_themes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -199,6 +202,9 @@ class AcademicKnowledgeRepresentation:
             "coverage": self.coverage.to_dict(),
             "filtered_admin_items": self.administrative_filtered,
             "exam_targets": self.high_yield_exam_targets,
+            "document_complexity_score": round(self.document_complexity_score, 1),
+            "estimated_study_minutes": self.estimated_study_minutes,
+            "key_themes": self.key_themes,
         }
 
     def render_blueprint_markdown(self) -> str:
@@ -487,6 +493,13 @@ class AcademicKnowledgeBuilder:
         else:
             overview = f"Structured academic curriculum on {topic}."
 
+        # Document Complexity & Study Estimates
+        word_count = len(full_text.split()) if full_text else total_count * 120
+        complexity_raw = (total_count * 0.1) + (len(concept_nodes) * 0.25) + (len(mechanisms) * 0.5) + (word_count / 1500)
+        complexity_score = max(1.0, min(10.0, complexity_raw))
+        est_study_minutes = max(5, int(math.ceil(word_count / 180 + len(concept_nodes) * 1.5)))
+        key_themes = [t for t in list(slide_titles.values())[:10] if not _ADMIN_REGEX.search(t)]
+
         return AcademicKnowledgeRepresentation(
             domain_topic=topic,
             summary_overview=overview,
@@ -500,4 +513,7 @@ class AcademicKnowledgeBuilder:
             coverage=coverage,
             administrative_filtered=admin_filtered,
             high_yield_exam_targets=exam_targets,
+            document_complexity_score=complexity_score,
+            estimated_study_minutes=est_study_minutes,
+            key_themes=key_themes,
         )

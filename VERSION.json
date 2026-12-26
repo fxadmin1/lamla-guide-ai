@@ -1,10 +1,10 @@
 {
-  "version": "2.4.1",
-  "release_name": "Advanced Academic Intelligence & Production Sync Engine",
-  "release_date": "2026-11-06",
+  "version": "2.5.0",
+  "release_name": "Real AI Diagnostics, Multi-Provider Failover & Adaptive Study Engine",
+  "release_date": "2026-12-25",
   "production_domain": "https://lamla-guide-ai.onrender.com",
   "repository": "https://github.com/fxadmin1/lamla-guide-ai",
-  "pwa_cache_version": "lamla-cache-v4-20261106",
+  "pwa_cache_version": "lamla-cache-v5-20261225",
   "migrations_included": [
     "20261009_security_and_storage.sql",
     "20261010_scale_and_performance_indexes.sql",
@@ -13,7 +13,8 @@
     "20261012_study_routines_and_notifications.sql",
     "20261013_class_groups_and_collaboration.sql",
     "20261013_exam_tracker_and_collaboration_refinement.sql",
-    "20261106_academic_engine_and_rls_verification.sql"
+    "20261106_academic_engine_and_rls_verification.sql",
+    "20261225_quiz_question_attempts_adaptive_learning.sql"
   ],
   "components": {
     "frontend": "Next.js 16.4.3 (React 19.3)",

@@ -365,6 +365,10 @@ export default function StudentDashboardPage() {
   const [quizTimerActive, setQuizTimerActive] = useState(false);
   const [quizTimeSpentSeconds, setQuizTimeSpentSeconds] = useState(0);
   const [quizTimeExpired, setQuizTimeExpired] = useState(false);
+  const [quizStudyMode, setQuizStudyMode] = useState<"study" | "exam">("study");
+  const [quizWeakTopics, setQuizWeakTopics] = useState<Array<{ topic: string; total: number; correct: number; accuracyPct: number }>>([]);
+  const [isGeneratingAdaptiveQuiz, setIsGeneratingAdaptiveQuiz] = useState(false);
+  const [aiProviderNotice, setAiProviderNotice] = useState<string | null>(null);
 
   const formatTime = (totalSeconds: number) => {
     const m = Math.floor(totalSeconds / 60);
@@ -1091,6 +1095,7 @@ export default function StudentDashboardPage() {
           }),
         });
         const data = await res.json();
+        setAiProviderNotice(data?.provider_warning || null);
         if (!data.summary) throw new Error(data.error || "Failed to generate summary.");
 
         const existingSum = summaries.find((s) => s.document_id === activeSession.id);
@@ -1145,6 +1150,7 @@ export default function StudentDashboardPage() {
           }),
         });
         const data = await res.json();
+        setAiProviderNotice(data?.provider_warning || null);
         if (!data.flashcards || data.flashcards.length === 0) {
           throw new Error(data.error || "No flashcards could be generated from this session.");
         }
@@ -1252,6 +1258,7 @@ export default function StudentDashboardPage() {
           }),
         });
         const data = await res.json();
+        setAiProviderNotice(data?.provider_warning || null);
         if (!data.notes) throw new Error(data.error || "Failed to generate detailed notes.");
 
         const existingNote = studyNotes.find(
@@ -1362,12 +1369,13 @@ export default function StudentDashboardPage() {
             contextDocument: activeSession?.extracted_text || "",
             educationalLevel: profile?.educational_level || "University / SHS",
             actionType: actionType || null,
-            chatHistory: newMessages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+            chatHistory: newMessages.slice(-14).map((m) => ({ role: m.role, content: m.content })),
             teachingMode: tutorTeachingMode,
           }
         })
       });
       const data = await res.json();
+      setAiProviderNotice(data?.provider_warning || null);
       if (data.answer) {
         const updatedWithAssistant = [
           ...newMessages,
@@ -1678,6 +1686,7 @@ export default function StudentDashboardPage() {
       });
 
       const data = await res.json();
+      setAiProviderNotice(data?.provider_warning || null);
       const rawReturned: any[] = Array.isArray(data.questions) ? data.questions : [];
       if (rawReturned.length === 0) {
         throw new Error(data.error || "Could not generate questions for this session's materials.");
@@ -1779,12 +1788,65 @@ export default function StudentDashboardPage() {
         : typeof quizTimeLimitMinutes === "number"
         ? quizTimeLimitMinutes
         : 15;
-    if (limit > 0) {
+    if (limit > 0 && quizStudyMode === "exam") {
       setQuizTimeLeft(limit * 60);
       setQuizTimerActive(true);
     } else {
       setQuizTimeLeft(null);
       setQuizTimerActive(false);
+    }
+  };
+
+  const handleLaunchAdaptivePractice = async (targetedTopics: string[]) => {
+    if (!activeSession || isGeneratingAdaptiveQuiz) return;
+    setIsGeneratingAdaptiveQuiz(true);
+    try {
+      const aiHeaders = await getAiFetchHeaders();
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: aiHeaders,
+        body: JSON.stringify({
+          action: "generate_adaptive_quiz",
+          content: activeSession.extracted_text || activeSession.title,
+          options: {
+            sessionId: activeSession.id,
+            count: 6,
+            difficulty: "intermediate",
+            type: "mixed",
+            forceTopics: targetedTopics,
+          },
+        }),
+      });
+      const data = await res.json();
+      setAiProviderNotice(data?.provider_warning || null);
+      if (data?.questions && data.questions.length > 0) {
+        const adaptiveQuizObj = {
+          id: `adaptive_${Date.now()}`,
+          document_id: activeSession.id,
+          title: `Targeted Practice: ${targetedTopics.slice(0, 2).join(", ")} (${data.questions.length} Qs)`,
+          total_questions: data.questions.length,
+          difficulty: "intermediate",
+          time_limit_minutes: 0,
+          quiz_questions: data.questions.map((q: any, i: number) => ({
+            id: `aq_${i}`,
+            question_text: q.question,
+            question_type: q.type || "mcq",
+            options: q.options || [],
+            correct_answer: q.correctAnswer || "",
+            explanation: q.explanation || "",
+            misconception: q.misconception || "",
+            order_index: i,
+            topic: q.topic || targetedTopics[0] || "Targeted Topic",
+          })),
+        };
+        startQuizRunner(adaptiveQuizObj);
+      } else {
+        alert("Could not generate adaptive practice questions at this moment.");
+      }
+    } catch (err: any) {
+      alert("Adaptive quiz error: " + (err?.message || err));
+    } finally {
+      setIsGeneratingAdaptiveQuiz(false);
     }
   };
 
@@ -1795,23 +1857,67 @@ export default function StudentDashboardPage() {
 
     const questions = activeQuiz.quiz_questions || [];
     let correctCount = 0;
+    const topicTracker: Record<string, { total: number; correct: number }> = {};
+    const aiHeaders = await getAiFetchHeaders();
 
     questions.forEach((q: any, i: number) => {
       const selected = (selectedAnswers[i] || "").trim().toLowerCase();
       const actual = String(q.correct_answer || "").trim().toLowerCase();
       const selectedLetter = selected.match(/^[a-e]/i)?.[0]?.toLowerCase() || selected;
       const actualLetter = actual.match(/^[a-e]/i)?.[0]?.toLowerCase() || actual;
+      const topicName = (q.topic || activeQuiz.title?.split(" - ")[0] || "Core Concept").trim();
 
-      if (selected && actual && (
-        selected === actual || 
-        selectedLetter === actualLetter || 
-        actual.startsWith(selected + ".") || 
-        actual.startsWith(selected + ")") ||
-        actual.startsWith(selected + " ")
-      )) {
+      const isCorrect = Boolean(
+        selected && actual && (
+          selected === actual ||
+          selectedLetter === actualLetter ||
+          actual.startsWith(selected + ".") ||
+          actual.startsWith(selected + ")") ||
+          actual.startsWith(selected + " ")
+        )
+      );
+
+      if (isCorrect) {
         correctCount += 1;
       }
+
+      if (!topicTracker[topicName]) {
+        topicTracker[topicName] = { total: 0, correct: 0 };
+      }
+      topicTracker[topicName].total += 1;
+      if (isCorrect) topicTracker[topicName].correct += 1;
+
+      if (activeSession) {
+        fetch("/api/ai", {
+          method: "POST",
+          headers: aiHeaders,
+          body: JSON.stringify({
+            action: "quiz_attempt_record",
+            options: {
+              sessionId: activeSession.id,
+              quizId: activeQuiz.id,
+              questionIndex: i,
+              topicLabel: topicName,
+              questionStem: String(q.question_text || q.question || "").slice(0, 200),
+              selectedAnswer: selectedAnswers[i] || "",
+              correctAnswer: q.correct_answer || "",
+              isCorrect,
+              difficulty: activeQuiz.difficulty || "intermediate",
+            },
+          }),
+        }).catch(() => {});
+      }
     });
+
+    const identifiedWeakTopics = Object.entries(topicTracker)
+      .filter(([, stats]) => stats.total > 0 && (stats.correct / stats.total) < 0.70)
+      .map(([topic, stats]) => ({
+        topic,
+        total: stats.total,
+        correct: stats.correct,
+        accuracyPct: Math.round((stats.correct / stats.total) * 100),
+      }));
+    setQuizWeakTopics(identifiedWeakTopics);
 
     const scorePct = Math.round((correctCount / questions.length) * 100);
     setQuizScore(scorePct);
@@ -2421,6 +2527,19 @@ export default function StudentDashboardPage() {
 
               {/* Main Tab Content Area */}
               <div className="flex-1 min-w-0 w-full space-y-6">
+
+                {aiProviderNotice && (
+                  <div className="mb-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 flex items-start justify-between gap-3">
+                    <span>{aiProviderNotice}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAiProviderNotice(null)}
+                      className="text-amber-700 dark:text-amber-300 hover:underline font-semibold shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
 
                 {/* ─── TAB 1: OVERVIEW ─── */}
                 {activeTab === "overview" && (
@@ -4232,6 +4351,40 @@ export default function StudentDashboardPage() {
                             );
                           })()}
 
+                          {quizWeakTopics.length > 0 && (
+                            <div className="p-4 rounded-xl bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-left space-y-3">
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-200">
+                                  Weak Topics Diagnostic (Below 70%)
+                                </span>
+                                <span className="text-xs px-2 py-0.5 rounded-full bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-100 font-bold">
+                                  {quizWeakTopics.length} topic{quizWeakTopics.length === 1 ? "" : "s"}
+                                </span>
+                              </div>
+                              <div className="space-y-1.5">
+                                {quizWeakTopics.map((wt, wIdx) => (
+                                  <div key={wIdx} className="flex items-center justify-between text-xs py-1 border-b border-amber-200/50 dark:border-amber-800/40 last:border-0">
+                                    <span className="font-medium text-slate-800 dark:text-slate-200 truncate max-w-[220px]">
+                                      {wt.topic}
+                                    </span>
+                                    <span className="text-red-600 dark:text-red-400 font-bold shrink-0">
+                                      {wt.accuracyPct}% accuracy ({wt.correct}/{wt.total})
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isGeneratingAdaptiveQuiz}
+                                onClick={() => handleLaunchAdaptivePractice(quizWeakTopics.map((w) => w.topic))}
+                                className="w-full py-2 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingAdaptiveQuiz ? "animate-spin" : ""}`} />
+                                <span>{isGeneratingAdaptiveQuiz ? "Generating adaptive practice..." : "Targeted Drill: Practice Weak Topics"}</span>
+                              </button>
+                            </div>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => {
@@ -4280,6 +4433,57 @@ export default function StudentDashboardPage() {
                             </button>
                           </div>
                         )}
+
+                        {/* Mode Switcher: Study Mode vs Exam Mode */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Mode:</span>
+                            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-800 text-xs">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setQuizStudyMode("study");
+                                  setQuizTimerActive(false);
+                                }}
+                                className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                                  quizStudyMode === "study"
+                                    ? "bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-400 shadow-sm"
+                                    : "text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                                }`}
+                              >
+                                Study Mode
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setQuizStudyMode("exam");
+                                  if (quizTimeLeft === null || quizTimeLeft === 0) setQuizTimeLeft(15 * 60);
+                                  setQuizTimerActive(true);
+                                }}
+                                className={`px-2.5 py-1 rounded-md font-semibold transition-colors ${
+                                  quizStudyMode === "exam"
+                                    ? "bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-400 shadow-sm"
+                                    : "text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                                }`}
+                              >
+                                Exam Mode
+                              </button>
+                            </div>
+                          </div>
+
+                          {quizStudyMode === "exam" && quizTimeLeft !== null && (
+                            <div className="flex items-center gap-1.5 text-xs font-mono font-semibold px-2.5 py-1 rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border border-amber-200/80">
+                              <Timer className="w-3.5 h-3.5" />
+                              <span>{formatTime(quizTimeLeft)}</span>
+                            </div>
+                          )}
+
+                          {quizStudyMode === "study" && (
+                            <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 hidden sm:inline">
+                              Instant learning &bull; Explanations revealed on click
+                            </span>
+                          )}
+                        </div>
 
                         <div className="space-y-2">
                           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">

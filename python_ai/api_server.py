@@ -325,6 +325,28 @@ class StreakHealthRequest(BaseModel):
     current_streak: int = 0
     streak_freezes_left: int = 2
 
+class QuizAttemptRecordRequest(BaseModel):
+    session_id: str
+    quiz_id: Optional[str] = None
+    question_index: int
+    topic_label: str
+    question_stem: str
+    selected_answer: str
+    correct_answer: str
+    is_correct: bool
+    difficulty: Optional[str] = "intermediate"
+
+class AdaptiveQuizRequest(BaseModel):
+    content: str
+    session_id: Optional[str] = None
+    question_count: Optional[int] = 5
+    difficulty: Optional[str] = "intermediate"
+    question_type: Optional[str] = "mixed"
+    force_topics: Optional[List[str]] = None
+
+_USER_QUIZ_ATTEMPTS: Dict[str, List[Dict[str, Any]]] = {}
+_ATTEMPTS_LOCK = threading.Lock()
+
 @app.get("/health")
 @app.get("/api/health")
 def health():
@@ -361,24 +383,37 @@ def version_info():
         "components": _VERSION_META.get("components", {}),
     }
 
+def _generation_meta() -> Dict[str, Any]:
+    diag = ai_engine.get_provider_diagnostics()
+    warning = None
+    if diag.get("last_generation_source") == "fallback":
+        err_detail = diag.get("last_provider_error") or "Primary AI providers unavailable."
+        warning = (
+            f"Live AI model temporarily unavailable ({err_detail}). "
+            "Showing structured offline synthesis. Configure a valid GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY on the server for full frontier reasoning."
+        )
+    elif diag.get("gemini_status") == "leaked_or_revoked" and not diag.get("has_dedicated_llm_key"):
+        warning = "Configured GEMINI_API_KEY was reported as leaked/revoked by Google (HTTP 403). Please rotate the API key in your environment."
+    return {
+        "handled_by": ai_engine.active_model_name,
+        "generation_source": diag.get("last_generation_source", "uninitialized"),
+        "provider_used": diag.get("last_provider_used", "uninitialized"),
+        "provider_warning": warning,
+    }
+
+
 @app.get("/api/provider-status")
 def provider_status():
-    import urllib.request
-    ollama_online = False
-    try:
-        with urllib.request.urlopen(f"{ai_engine.ollama_endpoint}/api/tags", timeout=2) as resp:
-            if resp.status == 200:
-                ollama_online = True
-    except Exception:
-        ollama_online = False
-
+    ollama_online = ai_engine._is_ollama_reachable()
+    diag = ai_engine.get_provider_diagnostics()
     return {
         "mode": ai_engine.mode,
         "active_model": ai_engine.active_model_name,
         "ollama_endpoint": ai_engine.ollama_endpoint,
         "ollama_online": ollama_online,
         "local_model_target": ai_engine.local_model,
-        "zero_paid_api_enforced": ai_engine.mode == "local_only"
+        "zero_paid_api_enforced": ai_engine.mode == "local_only",
+        "diagnostics": diag,
     }
 
 @app.post("/api/set-provider-mode")
@@ -468,12 +503,7 @@ async def upload_and_parse(
                 cached_data.get("full_text", ""),
                 clean_filename,
                 cached_data.get("key_concepts"),
-            )
-            return {"success": True, "data": cached_data, "deduplicated": True}
-            schedule_background_enrichment(
-                cached_data.get("full_text", ""),
-                clean_filename,
-                cached_data.get("key_concepts"),
+                user_id=user_id,
             )
             return {"success": True, "data": cached_data, "deduplicated": True}
 
@@ -526,6 +556,7 @@ async def upload_and_parse(
             result.get("full_text", ""),
             clean_filename,
             result.get("key_concepts"),
+            user_id=user_id,
         )
 
         return {"success": True, "data": result}
@@ -587,7 +618,7 @@ def generate_summary(
             "title": req.document_title,
             "style": req.style,
             "summary": summary_text,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -598,11 +629,15 @@ def generate_explanation(
     user: Dict[str, Any] = Depends(get_authenticated_user),
 ):
     try:
-        text = ai_engine.generate_detailed_explanation(req.content, educational_level=req.educational_level)
+        text = ai_engine.generate_detailed_explanation(
+            req.content,
+            educational_level=req.educational_level,
+            user_id=user["id"],
+        )
         return {
             "success": True,
             "explanation": text,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -622,7 +657,7 @@ def generate_notes(
         return {
             "success": True,
             "notes": notes,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -639,12 +674,13 @@ def regenerate_notes_section(
             slide_context=req.slide_context,
             instruction=req.instruction or "standard_refresh",
             educational_level=req.educational_level or "Senior High School (SHS) & University",
+            user_id=user["id"],
         )
         return {
             "success": True,
             "section_title": req.section_title,
             "content": content,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -704,11 +740,15 @@ def generate_teach_zero(
     user: Dict[str, Any] = Depends(get_authenticated_user),
 ):
     try:
-        notes = ai_engine.generate_teach_me_from_zero(req.content, educational_level=req.educational_level)
+        notes = ai_engine.generate_teach_me_from_zero(
+            req.content,
+            educational_level=req.educational_level,
+            user_id=user["id"],
+        )
         return {
             "success": True,
             "teach_zero": notes,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -725,7 +765,7 @@ def generate_flashcards(
             "total_requested": req.count or 10,
             "total_generated": len(cards),
             "flashcards": cards,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -748,7 +788,147 @@ def generate_quiz(
             "success": True,
             "total_questions": len(questions),
             "questions": questions,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/quiz-attempt-record")
+def record_quiz_attempt(
+    req: QuizAttemptRecordRequest,
+    user: Dict[str, Any] = Depends(get_authenticated_user),
+):
+    """
+    Stores an individual question attempt (correct/incorrect, topic, difficulty)
+    strictly namespaced to the authenticated user for adaptive learning and weak topic tracking.
+    """
+    user_id = user["id"]
+    record = {
+        "user_id": user_id,
+        "session_id": req.session_id,
+        "quiz_id": req.quiz_id,
+        "question_index": req.question_index,
+        "topic_label": req.topic_label.strip(),
+        "question_stem": req.question_stem[:250],
+        "selected_answer": req.selected_answer,
+        "correct_answer": req.correct_answer,
+        "is_correct": bool(req.is_correct),
+        "difficulty": req.difficulty or "intermediate",
+        "attempted_at": time.time(),
+    }
+    with _ATTEMPTS_LOCK:
+        if user_id not in _USER_QUIZ_ATTEMPTS:
+            _USER_QUIZ_ATTEMPTS[user_id] = []
+        user_list = _USER_QUIZ_ATTEMPTS[user_id]
+        if len(user_list) >= 1000:
+            user_list.pop(0)
+        user_list.append(record)
+
+    return {"success": True, "recorded": True}
+
+@app.get("/api/quiz-weak-topics")
+def get_quiz_weak_topics(
+    session_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_authenticated_user),
+):
+    """
+    Aggregates question performance per topic for the authenticated student.
+    Returns weak topics (<70% accuracy) to power adaptive practice and targeted drills.
+    """
+    user_id = user["id"]
+    with _ATTEMPTS_LOCK:
+        all_attempts = list(_USER_QUIZ_ATTEMPTS.get(user_id, []))
+
+    if session_id:
+        all_attempts = [a for a in all_attempts if a.get("session_id") == session_id]
+
+    topic_stats: Dict[str, Dict[str, int]] = {}
+    for a in all_attempts:
+        top = (a.get("topic_label") or "Core Topic").strip()
+        if not top:
+            continue
+        if top not in topic_stats:
+            topic_stats[top] = {"total": 0, "correct": 0}
+        topic_stats[top]["total"] += 1
+        if a.get("is_correct"):
+            topic_stats[top]["correct"] += 1
+
+    weak_topics: List[Dict[str, Any]] = []
+    mastered_topics: List[Dict[str, Any]] = []
+
+    for top, s in topic_stats.items():
+        tot = s["total"]
+        cor = s["correct"]
+        pct = round((cor / tot) * 100) if tot > 0 else 0
+        entry = {
+            "topic": top,
+            "total_attempts": tot,
+            "correct_count": cor,
+            "accuracy_pct": pct,
+        }
+        if pct < 70:
+            entry["needs_review"] = True
+            weak_topics.append(entry)
+        else:
+            entry["needs_review"] = False
+            mastered_topics.append(entry)
+
+    weak_topics.sort(key=lambda x: (x["accuracy_pct"], -x["total_attempts"]))
+    mastered_topics.sort(key=lambda x: -x["accuracy_pct"])
+
+    return {
+        "success": True,
+        "weak_topics": weak_topics,
+        "mastered_topics": mastered_topics,
+        "total_recorded_attempts": len(all_attempts),
+    }
+
+@app.post("/api/generate-adaptive-quiz")
+def generate_adaptive_quiz(
+    req: AdaptiveQuizRequest,
+    user: Dict[str, Any] = Depends(get_authenticated_user),
+):
+    """
+    Generates an adaptive practice quiz targeted specifically to the student's identified weak topics.
+    """
+    user_id = user["id"]
+    focus_topics = list(req.force_topics or [])
+
+    if not focus_topics:
+        with _ATTEMPTS_LOCK:
+            all_attempts = list(_USER_QUIZ_ATTEMPTS.get(user_id, []))
+        if req.session_id:
+            all_attempts = [a for a in all_attempts if a.get("session_id") == req.session_id]
+
+        topic_stats: Dict[str, Dict[str, int]] = {}
+        for a in all_attempts:
+            top = (a.get("topic_label") or "").strip()
+            if top:
+                if top not in topic_stats:
+                    topic_stats[top] = {"total": 0, "correct": 0}
+                topic_stats[top]["total"] += 1
+                if a.get("is_correct"):
+                    topic_stats[top]["correct"] += 1
+
+        for top, s in topic_stats.items():
+            if s["total"] > 0 and (s["correct"] / s["total"]) < 0.70:
+                focus_topics.append(top)
+
+    try:
+        questions = ai_engine.generate_practice_quiz(
+            content=req.content,
+            count=req.question_count or 5,
+            difficulty=req.difficulty or "intermediate",
+            question_type=req.question_type or "mixed",
+            focus_weak_topics=focus_topics if focus_topics else None,
+            user_id=user_id,
+        )
+        return {
+            "success": True,
+            "total_questions": len(questions),
+            "questions": questions,
+            "targeted_weak_topics": focus_topics,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -759,12 +939,12 @@ def explain_three_ways_endpoint(
     user: Dict[str, Any] = Depends(get_authenticated_user),
 ):
     try:
-        explanations = ai_engine.explain_three_ways(req.concept, context=req.context or "")
+        explanations = ai_engine.explain_three_ways(req.concept, context=req.context or "", user_id=user["id"])
         return {
             "success": True,
             "concept": req.concept,
             "explanations": explanations,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -779,11 +959,12 @@ def active_recall_coach_endpoint(
             question=req.question,
             student_answer=req.student_answer,
             reference_text=req.reference_text or "",
+            user_id=user["id"],
         )
         return {
             "success": True,
             "evaluation": evaluation,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -806,7 +987,7 @@ def ai_tutor_dialogue(
         return {
             "success": True,
             "answer": response,
-            "handled_by": ai_engine.active_model_name,
+            **_generation_meta(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

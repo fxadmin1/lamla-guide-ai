@@ -716,11 +716,22 @@ export default function SourceGroundedNotesWorkspace({
                     );
                   },
 
-                  h3: ({ children }) => (
-                    <h3 className="text-base font-semibold text-slate-800 dark:text-slate-200 mt-8 mb-3.5">
-                      {children}
-                    </h3>
-                  ),
+                  h3: ({ children }) => {
+                    const hText = typeof children === "string" ? children : String(children);
+                    const isCore = hText.toLowerCase().includes("core lecture");
+                    const isSupp = hText.toLowerCase().includes("supplementary");
+                    let badgeClass = "text-base font-semibold text-slate-800 dark:text-slate-200 mt-8 mb-3.5";
+                    if (isCore) {
+                      badgeClass = "text-base font-semibold text-blue-900 dark:text-blue-200 bg-blue-50/70 dark:bg-blue-950/40 border-l-4 border-blue-500 pl-3.5 py-1.5 rounded-r-lg mt-8 mb-3.5";
+                    } else if (isSupp) {
+                      badgeClass = "text-base font-semibold text-emerald-900 dark:text-emerald-200 bg-emerald-50/70 dark:bg-emerald-950/40 border-l-4 border-emerald-500 pl-3.5 py-1.5 rounded-r-lg mt-8 mb-3.5";
+                    }
+                    return (
+                      <h3 className={badgeClass}>
+                        {children}
+                      </h3>
+                    );
+                  },
 
                   p: ({ children }) => {
                     if (typeof children === "string") {

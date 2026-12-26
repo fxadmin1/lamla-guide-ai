@@ -12,6 +12,8 @@ import {
   Headphones,
   Volume2,
   RefreshCw,
+  Download,
+  Clock,
 } from "lucide-react";
 import { useAudioPlayer } from "@/contexts/AudioPlayerContext";
 import { createSpeechChunks, SpeechChunk } from "@/lib/audioEngine";
@@ -199,6 +201,41 @@ export default function StudyContentRenderer({
     window.print();
   };
 
+  const handleDownloadMarkdown = () => {
+    try {
+      const blob = new Blob([renderedContent], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const safeTitle = (effectiveTitle || "Academic_Summary").replace(/[^a-zA-Z0-9_\-]+/g, "_");
+      link.href = url;
+      link.download = `${safeTitle}.md`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch {}
+  };
+
+  const metrics = React.useMemo(() => {
+    const words = renderedContent.split(/\s+/).filter(Boolean).length;
+    const estMinutes = Math.max(1, Math.round(words / 200));
+    return { words, estMinutes };
+  }, [renderedContent]);
+
+  const summaryHeadings = React.useMemo(() => {
+    const list: { id: string; title: string }[] = [];
+    const lines = renderedContent.split("\n");
+    lines.forEach((line, idx) => {
+      const match = line.match(/^##\s+(.+)$/);
+      if (match) {
+        const hTitle = match[1].replace(/[*_`]/g, "").trim();
+        const id = `sum-heading-${idx}-${hTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+        list.push({ id, title: hTitle });
+      }
+    });
+    return list;
+  }, [renderedContent]);
+
   const getNodeText = (node: any): string => {
     if (!node) return "";
     if (typeof node === "string") return node;
@@ -333,6 +370,21 @@ export default function StudyContentRenderer({
               {isExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
 
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">
+              <Clock className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>{metrics.estMinutes} min read ({metrics.words.toLocaleString()} words)</span>
+            </span>
+
+            <button
+              type="button"
+              onClick={handleDownloadMarkdown}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 text-xs font-medium transition-colors"
+              title="Download as Markdown"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Export .md</span>
+            </button>
+
             <button
               type="button"
               onClick={handleCopy}
@@ -361,6 +413,30 @@ export default function StudyContentRenderer({
             />
           </div>
         </div>
+
+        {/* Topic Jump Navigation Bar */}
+        {summaryHeadings.length > 1 && (
+          <div className="px-5 py-2.5 bg-slate-50/90 dark:bg-slate-950/70 border-b border-slate-200/80 dark:border-slate-800/80 flex items-center gap-2 overflow-x-auto text-xs no-scrollbar print:hidden">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 shrink-0">
+              Jump to Topic:
+            </span>
+            {summaryHeadings.map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                onClick={() => {
+                  const targetEl = document.getElementById(h.id);
+                  if (targetEl) {
+                    targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }
+                }}
+                className="px-2.5 py-1 rounded-md bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:border-blue-500 hover:text-blue-600 dark:hover:text-blue-400 shrink-0 font-medium transition-colors"
+              >
+                {h.title}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Content Body + Left & Right Draggable Fast-Scroll Handles */}
         <div className="relative overflow-hidden">
@@ -417,8 +493,11 @@ export default function StudyContentRenderer({
                 },
                 h2: ({ children }) => {
                   const headingText = getNodeText(children);
+                  const matchedH = summaryHeadings.find(
+                    (sh) => sh.title.toLowerCase().trim() === headingText.toLowerCase().trim()
+                  );
                   return (
-                    <div className="group flex items-baseline justify-between gap-3 mt-10 mb-4 pt-3 border-t border-slate-100 dark:border-slate-800/70">
+                    <div id={matchedH?.id} className="group flex items-baseline justify-between gap-3 mt-10 mb-4 pt-3 border-t border-slate-100 dark:border-slate-800/70 scroll-mt-6">
                       <h2 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-100 tracking-tight">
                         {children}
                       </h2>

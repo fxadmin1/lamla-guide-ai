@@ -1,7 +1,7 @@
 // LAMLA Guide AI — Progressive Web App Service Worker
 // "It's Never Too Late To Study."
 
-const CACHE_NAME = "lamla-cache-v4-20261106";
+const CACHE_NAME = "lamla-cache-v5-20261225";
 const STATIC_ASSETS = [
   "/manifest.json",
   "/icon-192.png",

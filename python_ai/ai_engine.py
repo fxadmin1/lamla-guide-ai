@@ -20,6 +20,7 @@ import re
 import socket
 import random
 import hashlib
+import logging
 import threading
 import urllib.parse
 import urllib.request
@@ -53,6 +54,7 @@ if hasattr(sys.stdout, "reconfigure"):
 DEFAULT_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 REVOKED_PLACEHOLDER_KEYS = {"AIzaSyAeEcyHo4mNkGaBYQnw1BSDCASSWwqY1aM", "placeholder", "your-api-key"}
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+logger = logging.getLogger("LAMLA.AIEngine")
 
 _ENV_MODEL = os.environ.get("GEMINI_MODEL", "").strip()
 _VALID_FAST_GEMINI_MODELS = [
@@ -96,7 +98,9 @@ class PythonAIEngine:
             if k.strip() and k.strip() not in REVOKED_PLACEHOLDER_KEYS
         ]
         self.current_key_idx = 0
-        self.groq_api_key = os.environ.get("GROQ_API_KEY", GROQ_API_KEY)
+        self.groq_api_key = (os.environ.get("GROQ_API_KEY", GROQ_API_KEY) or "").strip()
+        self.openai_api_key = (os.environ.get("OPENAI_API_KEY", "") or "").strip()
+        self.openrouter_api_key = (os.environ.get("OPENROUTER_API_KEY", "") or "").strip()
         self.mode = (mode or DEFAULT_AI_MODE).lower()
         self.local_model = local_model or LOCAL_MODEL_NAME
         self.ollama_endpoint = (ollama_endpoint or OLLAMA_ENDPOINT).rstrip("/")
@@ -105,11 +109,77 @@ class PythonAIEngine:
         self._dead_gemini_models: set = set()
         self._key_cooldown_until: Dict[str, float] = {}
         self._free_cloud_cooldown_until: float = 0.0
+        self._free_cloud_lock = threading.Lock()
         self._ollama_status: Tuple[float, bool] = (0.0, False)
-        self.active_model_name = self.local_model if self.mode == "local_only" else self.hosted_models[0]
+
+        # Honest real-time provider telemetry (no secret values ever stored or returned)
+        self.gemini_key_status: str = "configured_unverified" if self.api_keys else "missing"
+        self.groq_key_status: str = "configured_unverified" if self.groq_api_key else "missing"
+        self.openai_key_status: str = "configured_unverified" if self.openai_api_key else "missing"
+        self.openrouter_key_status: str = "configured_unverified" if self.openrouter_api_key else "missing"
+        self.free_cloud_status: str = "available_rate_limited"
+        self.last_provider_used: str = "uninitialized"
+        self.last_provider_error: Optional[str] = None
+        self.last_generation_source: str = "uninitialized"
+
+        if self.mode == "local_only":
+            self.active_model_name = self.local_model
+        elif self.api_keys:
+            self.active_model_name = self.hosted_models[0]
+        elif self.groq_api_key:
+            self.active_model_name = "Groq (llama-3.3-70b-versatile)"
+        elif self.openrouter_api_key:
+            self.active_model_name = "OpenRouter"
+        elif self.openai_api_key:
+            self.active_model_name = "OpenAI (gpt-4o-mini)"
+        else:
+            self.active_model_name = "LAMLA Cloud Free Fallback"
+
         self._cache: Dict[str, Any] = {}
         self._blueprint_cache: Dict[str, Any] = {}
         self._lock = threading.Lock()
+
+    def has_dedicated_llm_key(self) -> bool:
+        """Returns True if at least one non-cooled-down dedicated LLM key (Gemini/Groq/OpenRouter/OpenAI) is active."""
+        now = time.time()
+        if any(self._key_cooldown_until.get(k, 0.0) <= now for k in self.api_keys):
+            return True
+        if self.groq_api_key and self.groq_key_status not in ("invalid", "leaked_or_revoked"):
+            return True
+        if self.openrouter_api_key and self.openrouter_key_status not in ("invalid", "leaked_or_revoked"):
+            return True
+        if self.openai_api_key and self.openai_key_status not in ("invalid", "leaked_or_revoked"):
+            return True
+        return False
+
+    def get_provider_diagnostics(self) -> Dict[str, Any]:
+        """Returns honest, secret-free runtime diagnostics for all AI providers."""
+        now = time.time()
+        active_gemini_keys = sum(1 for k in self.api_keys if self._key_cooldown_until.get(k, 0.0) <= now)
+        free_cloud_cooldown_s = max(0, int(round(self._free_cloud_cooldown_until - now)))
+        return {
+            "gemini_configured": len(self.api_keys) > 0,
+            "gemini_key_count": len(self.api_keys),
+            "gemini_active_keys": active_gemini_keys,
+            "gemini_status": self.gemini_key_status,
+            "groq_configured": bool(self.groq_api_key),
+            "groq_status": self.groq_key_status,
+            "openrouter_configured": bool(self.openrouter_api_key),
+            "openrouter_status": self.openrouter_key_status,
+            "openai_configured": bool(self.openai_api_key),
+            "openai_status": self.openai_key_status,
+            "free_cloud_status": self.free_cloud_status,
+            "free_cloud_cooldown_seconds": free_cloud_cooldown_s,
+            "has_dedicated_llm_key": self.has_dedicated_llm_key(),
+            "last_provider_used": self.last_provider_used,
+            "last_generation_source": self.last_generation_source,
+            "last_provider_error": self.last_provider_error,
+        }
+
+    def _record_fallback(self, reason: str):
+        self.last_generation_source = "fallback"
+        self.last_provider_used = "deterministic_fallback"
+        self.last_provider_error = reason[:240]
 
     def set_mode(self, mode: str):
         valid_modes = ["local_only", "free_configured", "manual_hybrid", "hosted_ai"]
@@ -166,17 +236,23 @@ class PythonAIEngine:
             self.active_model_name = f"Ollama ({self.local_model})"
             return text
 
-    def _call_groq(
+    def _call_openai_compat(
         self,
+        provider_label: str,
+        endpoint: str,
+        api_key: str,
+        models: List[str],
         prompt: str,
         system_prompt: str = None,
         json_mode: bool = False,
         temperature: float = 0.3,
+        status_attr: str = "openai_key_status",
+        timeout: float = 25.0,
     ) -> str:
-        if not self.groq_api_key:
-            raise RuntimeError("GROQ_API_KEY not configured.")
-        endpoint = "https://api.groq.com/openai/v1/chat/completions"
-        for model in ("llama-3.1-8b-instant", "llama-3.3-70b-versatile"):
+        if not api_key:
+            raise RuntimeError(f"{provider_label} API key not configured.")
+        last_err = None
+        for model in models:
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
@@ -194,20 +270,55 @@ class PythonAIEngine:
                 data=data,
                 headers={
                     "Content-Type": "application/json",
-                    "Authorization": f"Bearer {self.groq_api_key}",
-                    "User-Agent": "LAMLAGuideAI/2.0",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "LAMLAGuideAI/2.5",
                 },
             )
             try:
-                with urllib.request.urlopen(req, timeout=22) as response:
+                with urllib.request.urlopen(req, timeout=timeout) as response:
                     res = json.loads(response.read().decode("utf-8"))
                     text = res["choices"][0]["message"]["content"]
                     if text:
-                        self.active_model_name = f"Groq ({model})"
+                        setattr(self, status_attr, "ok")
+                        self.active_model_name = f"{provider_label} ({model})"
+                        self.last_provider_used = f"{provider_label.lower()}:{model}"
+                        self.last_generation_source = "llm"
+                        self.last_provider_error = None
                         return text
-            except Exception:
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="ignore")[:200]
+                last_err = RuntimeError(f"{provider_label} {model} HTTP {e.code}: {err_body}")
+                if e.code in (401, 403):
+                    setattr(self, status_attr, "invalid")
+                    logger.warning(f"{provider_label} key rejected (HTTP {e.code}).")
+                    break
+                logger.warning(f"{provider_label} model {model} failed: HTTP {e.code}")
                 continue
-        raise RuntimeError("Groq inference unavailable.")
+            except Exception as e:
+                last_err = e
+                logger.warning(f"{provider_label} model {model} error: {e}")
+                continue
+        raise last_err or RuntimeError(f"{provider_label} inference unavailable.")
+
+    def _call_groq(
+        self,
+        prompt: str,
+        system_prompt: str = None,
+        json_mode: bool = False,
+        temperature: float = 0.3,
+    ) -> str:
+        return self._call_openai_compat(
+            provider_label="Groq",
+            endpoint="https://api.groq.com/openai/v1/chat/completions",
+            api_key=self.groq_api_key,
+            models=["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+            prompt=prompt,
+            system_prompt=system_prompt,
+            json_mode=json_mode,
+            temperature=temperature,
+            status_attr="groq_key_status",
+            timeout=25.0,
+        )
 
     def _call_gemini_hosted(
         self,
@@ -261,26 +372,53 @@ class PythonAIEngine:
                         text = result["candidates"][0]["content"]["parts"][0]["text"]
                         self._preferred_gemini_model = model
                         self.active_model_name = model
+                        self.gemini_key_status = "ok"
+                        self.last_provider_used = f"gemini:{model}"
+                        self.last_generation_source = "llm"
+                        self.last_provider_error = None
                         self.current_key_idx = idx
                         return text
                 except urllib.error.HTTPError as e:
+                    err_body = ""
+                    try:
+                        err_body = e.read().decode("utf-8", errors="ignore")
+                    except Exception:
+                        pass
                     if e.code == 404:
                         self._dead_gemini_models.add(model)
                         continue
                     if e.code in (400, 401, 403):
-                        # Key is invalid, restricted, or expired — cooldown for 15 minutes and break immediately
-                        self._key_cooldown_until[active_key] = time.time() + 900.0
-                        last_error = RuntimeError(f"Gemini key unavailable ({e.code}) on {model}")
+                        is_leaked = "leaked" in err_body.lower()
+                        self.gemini_key_status = "leaked_or_revoked" if is_leaked else f"rejected_{e.code}"
+                        cooldown_sec = 3600.0 if is_leaked else 900.0
+                        self._key_cooldown_until[active_key] = time.time() + cooldown_sec
+                        msg = (
+                            f"Gemini API key was reported as leaked/revoked (HTTP {e.code}). Rotate GEMINI_API_KEY."
+                            if is_leaked
+                            else f"Gemini API key rejected (HTTP {e.code}) on {model}."
+                        )
+                        self.last_provider_error = msg
+                        logger.warning(msg)
+                        last_error = RuntimeError(msg)
                         break
                     if e.code == 429:
+                        self.gemini_key_status = "rate_limited"
                         self._key_cooldown_until[active_key] = time.time() + 90.0
-                        last_error = RuntimeError(f"Gemini rate limit ({e.code}) on {model}")
+                        msg = f"Gemini rate limit (HTTP 429) on {model}."
+                        self.last_provider_error = msg
+                        logger.warning(msg)
+                        last_error = RuntimeError(msg)
                         break
-                    err_body = e.read().decode("utf-8", errors="ignore")
-                    last_error = RuntimeError(f"Model {model} HTTP {e.code}: {err_body[:120]}")
+                    msg = f"Gemini {model} HTTP {e.code}: {err_body[:120]}"
+                    self.last_provider_error = msg
+                    logger.warning(msg)
+                    last_error = RuntimeError(msg)
                     break
                 except Exception as e:
                     self._key_cooldown_until[active_key] = time.time() + 60.0
+                    self.gemini_key_status = "network_error"
+                    self.last_provider_error = f"Gemini error: {str(e)[:120]}"
+                    logger.warning(self.last_provider_error)
                     last_error = e
                     break
 
@@ -294,22 +432,26 @@ class PythonAIEngine:
         temperature: float = 0.3,
     ) -> str:
         """
-        Zero-key, zero-credit-exhaustion OpenAI-compatible cloud fallback
-        with strict 4s timeout and cooldown memory so slow endpoints never cause lag.
+        Zero-key OpenAI-compatible cloud fallback.
+        Serialized via _free_cloud_lock and immediately honors HTTP 402 FREE_LIMIT retry windows
+        so parallel batches never waste time hammering rate-limited endpoints.
         """
-        if time.time() < self._free_cloud_cooldown_until:
-            raise RuntimeError("Free cloud fallback in cooldown.")
+        with self._free_cloud_lock:
+            now = time.time()
+            if now < self._free_cloud_cooldown_until:
+                wait_left = int(round(self._free_cloud_cooldown_until - now))
+                self.free_cloud_status = "rate_limited"
+                raise RuntimeError(f"Free cloud fallback rate-limited ({wait_left}s cooldown remaining).")
 
-        messages = []
-        sys_msg = system_prompt or "You are LAMLA Guide AI, an accurate academic tutor and exam engine."
-        if json_mode:
-            sys_msg += "\nIMPORTANT: Return ONLY valid JSON without markdown code fences."
-        messages.append({"role": "system", "content": sys_msg})
-        messages.append({"role": "user", "content": prompt[:24000]})
+            messages = []
+            sys_msg = system_prompt or "You are LAMLA Guide AI, an accurate academic tutor and exam engine."
+            if json_mode:
+                sys_msg += "\nIMPORTANT: Return ONLY valid JSON without markdown code fences."
+            messages.append({"role": "system", "content": sys_msg})
+            messages.append({"role": "user", "content": prompt[:24000]})
 
-        for candidate_model in ("openai", "openai-large", "mistral"):
             payload: Dict[str, Any] = {
-                "model": candidate_model,
+                "model": "openai",
                 "messages": messages,
                 "temperature": temperature,
                 "seed": random.randint(1, 99999),
@@ -322,11 +464,11 @@ class PythonAIEngine:
                 data=data,
                 headers={
                     "Content-Type": "application/json",
-                    "User-Agent": "LAMLAGuideAI/2.0 (Academic Intelligence Engine)",
+                    "User-Agent": "LAMLAGuideAI/2.5 (Academic Intelligence Engine)",
                 },
             )
             try:
-                with urllib.request.urlopen(req, timeout=22.0) as resp:
+                with urllib.request.urlopen(req, timeout=28.0) as resp:
                     raw_body = resp.read().decode("utf-8", errors="replace").strip()
                     if raw_body.startswith("{"):
                         try:
@@ -334,18 +476,50 @@ class PythonAIEngine:
                             if isinstance(parsed, dict) and "choices" in parsed:
                                 content = parsed["choices"][0]["message"]["content"]
                                 if content and len(content.strip()) > 2:
-                                    self.active_model_name = f"LAMLA Cloud ({candidate_model})"
+                                    used_model = parsed.get("model") or "openai"
+                                    self.free_cloud_status = "ok"
+                                    self.active_model_name = f"LAMLA Cloud ({used_model})"
+                                    self.last_provider_used = f"pollinations:{used_model}"
+                                    self.last_generation_source = "llm"
+                                    self.last_provider_error = None
                                     return content
                         except Exception:
                             pass
                     if raw_body and len(raw_body) > 10:
-                        self.active_model_name = f"LAMLA Cloud ({candidate_model})"
+                        self.free_cloud_status = "ok"
+                        self.active_model_name = "LAMLA Cloud (openai)"
+                        self.last_provider_used = "pollinations:openai"
+                        self.last_generation_source = "llm"
+                        self.last_provider_error = None
                         return raw_body
-            except Exception:
-                continue
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if e.code in (402, 429):
+                    retry_s = 45.0
+                    m_retry = re.search(r"retry\s+after\s+(\d+)\s*s", err_body, re.IGNORECASE)
+                    if m_retry:
+                        retry_s = max(10.0, min(120.0, float(m_retry.group(1))))
+                    self._free_cloud_cooldown_until = time.time() + retry_s
+                    self.free_cloud_status = "rate_limited"
+                    msg = f"Free cloud LLM rate limit (HTTP {e.code}): retry after {int(retry_s)}s."
+                    logger.warning(msg)
+                    raise RuntimeError(msg)
+                self.free_cloud_status = f"error_{e.code}"
+                self._free_cloud_cooldown_until = time.time() + 15.0
+                logger.warning(f"Free cloud LLM HTTP {e.code}: {err_body[:160]}")
+                raise RuntimeError(f"Free cloud LLM HTTP {e.code}")
+            except Exception as e:
+                self.free_cloud_status = "network_error"
+                self._free_cloud_cooldown_until = time.time() + 15.0
+                logger.warning(f"Free cloud LLM error: {e}")
+                raise RuntimeError(f"Free cloud LLM error: {e}")
 
-        self._free_cloud_cooldown_until = time.time() + 15.0
-        raise RuntimeError("Free cloud fallback temporarily unreachable.")
+            self._free_cloud_cooldown_until = time.time() + 15.0
+            raise RuntimeError("Free cloud fallback returned empty response.")
 
     def call_gemini_vision(
         self,
@@ -428,37 +602,91 @@ class PythonAIEngine:
             return val
 
         if os.environ.get("LAMLA_OFFLINE_AI", "false").lower() in ("true", "1", "yes"):
+            self._record_fallback("Offline test mode enabled.")
             raise RuntimeError("Offline mode: AI cloud inference skipped.")
 
         if self.mode == "local_only":
-            return _store(self._call_ollama(prompt, system_prompt, json_mode=json_mode, temperature=temperature))
+            res = self._call_ollama(prompt, system_prompt, json_mode=json_mode, temperature=temperature)
+            self.last_generation_source = "llm"
+            self.last_provider_used = f"ollama:{self.local_model}"
+            self.last_provider_error = None
+            return _store(res)
+
+        provider_errors: List[str] = []
 
         # 1. Gemini Fast Flash
-        try:
-            return _store(self._call_gemini_hosted(prompt, system_prompt, json_mode=json_mode, temperature=temperature))
-        except Exception:
-            pass
+        if self.api_keys:
+            try:
+                return _store(self._call_gemini_hosted(prompt, system_prompt, json_mode=json_mode, temperature=temperature))
+            except Exception as e:
+                provider_errors.append(f"Gemini: {e}")
 
-        # 2. Groq Cloud Free Tier
+        # 2. Groq Cloud (ultra-fast Llama 3.3 70B)
         if self.groq_api_key:
             try:
                 return _store(self._call_groq(prompt, system_prompt, json_mode=json_mode, temperature=temperature))
-            except Exception:
-                pass
+            except Exception as e:
+                provider_errors.append(f"Groq: {e}")
 
-        # 3. Unlimited Keyless Free Cloud LLM
+        # 3. OpenRouter (if configured)
+        if self.openrouter_api_key:
+            try:
+                return _store(
+                    self._call_openai_compat(
+                        provider_label="OpenRouter",
+                        endpoint="https://openrouter.ai/api/v1/chat/completions",
+                        api_key=self.openrouter_api_key,
+                        models=["google/gemini-2.5-flash", "meta-llama/llama-3.3-70b-instruct:free", "openai/gpt-4o-mini"],
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        json_mode=json_mode,
+                        temperature=temperature,
+                        status_attr="openrouter_key_status",
+                    )
+                )
+            except Exception as e:
+                provider_errors.append(f"OpenRouter: {e}")
+
+        # 4. OpenAI (if configured)
+        if self.openai_api_key:
+            try:
+                return _store(
+                    self._call_openai_compat(
+                        provider_label="OpenAI",
+                        endpoint="https://api.openai.com/v1/chat/completions",
+                        api_key=self.openai_api_key,
+                        models=["gpt-4o-mini", "gpt-4.1-mini"],
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        json_mode=json_mode,
+                        temperature=temperature,
+                        status_attr="openai_key_status",
+                    )
+                )
+            except Exception as e:
+                provider_errors.append(f"OpenAI: {e}")
+
+        # 5. Free Cloud LLM (Pollinations, rate-limited)
         try:
             return _store(self._call_free_cloud_llm(prompt, system_prompt, json_mode=json_mode, temperature=temperature))
-        except Exception:
-            pass
+        except Exception as e:
+            provider_errors.append(f"FreeCloud: {e}")
 
-        # 4. Local Ollama (instant skip if offline)
+        # 6. Local Ollama (instant skip if offline)
         try:
-            return _store(self._call_ollama(prompt, system_prompt, json_mode=json_mode, temperature=temperature))
-        except Exception:
-            pass
+            res = self._call_ollama(prompt, system_prompt, json_mode=json_mode, temperature=temperature)
+            self.last_generation_source = "llm"
+            self.last_provider_used = f"ollama:{self.local_model}"
+            self.last_provider_error = None
+            return _store(res)
+        except Exception as e:
+            provider_errors.append(f"Ollama: {e}")
 
-        raise RuntimeError("All cloud and local AI providers were temporarily unreachable.")
+        combined_err = " | ".join(provider_errors[:4]) or "No configured AI provider available."
+        self._record_fallback(combined_err)
+        self.active_model_name = "LAMLA Local Deterministic Fallback"
+        logger.warning(f"All AI providers failed; falling back to local synthesis: {combined_err}")
+        raise RuntimeError(combined_err)
 
     # ─────────────────────────────────────────────────────────────
     # SLIDE PARSING & SHARED ACADEMIC INTELLIGENCE ENGINE
@@ -653,6 +881,11 @@ class PythonAIEngine:
         if honesty_notices:
             blueprint_lines.append("- Extraction Honesty Notice: " + " ".join(honesty_notices))
 
+        total_words = len(content.split())
+        complexity_score = min(10.0, max(1.0, (len(raw_slides) * 0.1) + (len(substantive_slides) * 0.15) + (len(concept_records) * 0.05) + (total_words / 1500.0)))
+        estimated_study_minutes = max(5, int(math.ceil(total_words / 180.0 + len(concept_records) * 0.5)))
+        slide_coverage_map = {s["num"]: True for s in substantive_slides}
+
         coverage_report = {
             "coverage_verified": len(substantive_slides) > 0,
             "total_raw_slides": len(raw_slides),
@@ -662,6 +895,9 @@ class PythonAIEngine:
             "table_slides_count": table_slides_count,
             "ocr_or_incomplete_slides_count": max(len(honesty_notices), len(visual_only_labels)),
             "honest_notice": " ".join(honesty_notices) if honesty_notices else "",
+            "document_complexity_score": round(complexity_score, 1),
+            "estimated_study_minutes": estimated_study_minutes,
+            "slide_coverage_map": slide_coverage_map,
         }
 
         blueprint = {
@@ -678,6 +914,9 @@ class PythonAIEngine:
             "concept_records": concept_records,
             "honesty_notices": honesty_notices,
             "coverage_report": coverage_report,
+            "document_complexity_score": round(complexity_score, 1),
+            "estimated_study_minutes": estimated_study_minutes,
+            "slide_coverage_map": slide_coverage_map,
             "blueprint_prompt": "\n".join(blueprint_lines),
         }
         with self._lock:
@@ -1606,7 +1845,8 @@ MANDATORY ACADEMIC SUMMARY RULES:
                 )
                 return self._sanitize_summary_output(raw_summary, main_topic) + honesty_footer
 
-            with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            _sum_workers = min(4, len(chunks)) if self.has_dedicated_llm_key() else 1
+            with ThreadPoolExecutor(max_workers=_sum_workers) as pool:
                 futs = [
                     pool.submit(
                         self.execute_ai_completion,
@@ -2079,7 +2319,8 @@ MANDATORY DETAILED STUDY NOTES RULES:
         if len(slide_batches) == 1:
             return header_intro + self._sanitize_notes_headings(_render_notes_batch(0, slide_batches[0]))
 
-        with ThreadPoolExecutor(max_workers=min(4, len(slide_batches))) as pool:
+        _notes_workers = min(4, len(slide_batches)) if self.has_dedicated_llm_key() else 1
+        with ThreadPoolExecutor(max_workers=_notes_workers) as pool:
             futures = [
                 pool.submit(_render_notes_batch, idx, b_slides)
                 for idx, b_slides in enumerate(slide_batches)
@@ -2092,10 +2333,11 @@ MANDATORY DETAILED STUDY NOTES RULES:
         self,
         content: str,
         educational_level: str = "Senior High School (SHS) & University",
+        user_id: Optional[str] = None,
     ) -> str:
-        return self.generate_study_notes(content, subject="Detailed Explanation", educational_level=educational_level)
+        return self.generate_study_notes(content, subject="Detailed Explanation", educational_level=educational_level, user_id=user_id)
 
-    def explain_three_ways(self, topic_or_concept: str, context: str = "") -> Dict[str, str]:
+    def explain_three_ways(self, topic_or_concept: str, context: str = "", user_id: Optional[str] = None) -> Dict[str, str]:
         web_info = research_topic_from_web(topic_or_concept, include_images=False)
         web_snippet = f"\nInternet Reference: {web_info['summary_text']}" if web_info.get("summary_text") else ""
         system = """You are LAMLA Guide AI's Multi-Angle Learning Coach.
@@ -2107,7 +2349,7 @@ Provide three distinct, clear explanations for the given concept in valid JSON:
 }"""
         prompt = f"Concept: {topic_or_concept}\nSlide Context: {context[:3000]}{web_snippet}"
         try:
-            raw = self.execute_ai_completion(prompt, system_prompt=system, json_mode=True, temperature=0.3)
+            raw = self.execute_ai_completion(prompt, system_prompt=system, json_mode=True, temperature=0.3, user_id=user_id)
             parsed = self._clean_json_response(raw)
             if isinstance(parsed, dict) and "simple" in parsed:
                 return parsed
@@ -2124,8 +2366,9 @@ Provide three distinct, clear explanations for the given concept in valid JSON:
         self,
         content: str,
         educational_level: str = "Senior High School (SHS) & University",
+        user_id: Optional[str] = None,
     ) -> str:
-        enrichment = get_cached_document_enrichment(content)
+        enrichment = get_cached_document_enrichment(content, user_id=user_id or "")
         web_note = f"\n\nVerified Internet Reference:\n{enrichment['knowledge_brief']}" if enrichment.get("knowledge_brief") else ""
         system = f"""You are LAMLA Guide AI's First-Principles Visual Teacher for {educational_level}.
 Assume ZERO prior background. Explain clearly from scratch with:
@@ -2140,6 +2383,7 @@ Assume ZERO prior background. Explain clearly from scratch with:
                 f"Teach this material from zero:\n\n{chunks[0]}{web_note}",
                 system_prompt=system,
                 temperature=0.32,
+                user_id=user_id,
             )
         except Exception:
             slides = self._parse_individual_slides(content)
@@ -2164,6 +2408,7 @@ Assume ZERO prior background. Explain clearly from scratch with:
         slide_context: str,
         instruction: str = "standard_refresh",
         educational_level: str = "Senior High School (SHS) & University",
+        user_id: Optional[str] = None,
     ) -> str:
         style_map = {
             "deeper_rigor": "Provide deeper academic mechanisms, formulas, Internet-verified depth, and examiner traps.",
@@ -2180,7 +2425,7 @@ Include `[Source: Slide X]` citations and return ONLY the regenerated section st
             f"SOURCE SLIDES:\n{slide_context[:28000]}{web_text}"
         )
         try:
-            return self.execute_ai_completion(prompt, system_prompt=system, temperature=0.25, use_cache=False)
+            return self.execute_ai_completion(prompt, system_prompt=system, temperature=0.25, use_cache=False, user_id=user_id)
         except Exception:
             return f"{section_title}\n\n{current_section_content}\n\n{web_text}".strip()
 
@@ -2319,7 +2564,7 @@ Respond ONLY with a valid JSON array:
         verified_images = enrichment.get("images") or [] if enrichment else []
         bp_prompt = blueprint.get("blueprint_prompt", "")
 
-        num_workers = min(4, max(1, math.ceil(target_count / 15)))
+        num_workers = min(4, max(1, math.ceil(target_count / 15))) if self.has_dedicated_llm_key() else 1
         slide_groups: List[str] = []
         if slides and num_workers > 1:
             per_grp = max(1, math.ceil(len(slides) / num_workers))
@@ -2785,7 +3030,7 @@ Return ONLY a valid JSON array of {count} objects:
 ]"""
 
         prompt = f"Generate {count} distinct, non-repeating {difficulty} academic examination questions starting at ID {start_index} from this material:\n\n{content}"
-        raw = self.execute_ai_completion(prompt, system_prompt=system, json_mode=True, temperature=0.25, use_cache=False)
+        raw = self.execute_ai_completion(prompt, system_prompt=system, json_mode=True, temperature=0.25, use_cache=False, user_id=user_id)
         parsed = self._clean_json_response(raw)
         if isinstance(parsed, list):
             return self._normalize_quiz_items(parsed, question_type)
@@ -2857,7 +3102,7 @@ Return ONLY a valid JSON array of {count} objects:
             batches.append((curr_items, curr_q_sum, "\n".join(curr_plan_lines)))
 
         all_raw_questions: List[Dict[str, Any]] = []
-        max_workers = min(6, max(1, len(batches)))
+        max_workers = min(6, max(1, len(batches))) if self.has_dedicated_llm_key() else 1
 
         def _run_batch(
             b_idx: int,
@@ -2876,6 +3121,7 @@ Return ONLY a valid JSON array of {count} objects:
                     focus_weak_topics=focus_weak_topics,
                     per_slide_plan=b_plan,
                     blueprint_prompt=bp_prompt,
+                    user_id=user_id,
                 )
                 if generated:
                     expanded_slide_nums: List[int] = []
@@ -3127,7 +3373,7 @@ Target Educational Level: {educational_level}. Teaching Mode: {teaching_mode or 
         prompt = f"{slide_section}{history_text}{external_ref_str}\n\nStudent Message:\n{query}"
 
         try:
-            answer = self.execute_ai_completion(prompt, system_prompt=system, temperature=0.35, use_cache=False)
+            answer = self.execute_ai_completion(prompt, system_prompt=system, temperature=0.35, use_cache=False, user_id=user_id)
         except Exception:
             if is_casual:
                 main_subj = blueprint["main_topic"] if blueprint else "your studies"
@@ -3157,7 +3403,7 @@ Target Educational Level: {educational_level}. Teaching Mode: {teaching_mode or 
 
         return answer
 
-    def active_recall_coach_evaluate(self, question: str, student_answer: str, reference_text: str) -> Dict[str, Any]:
+    def active_recall_coach_evaluate(self, question: str, student_answer: str, reference_text: str, user_id: Optional[str] = None) -> Dict[str, Any]:
         system = """You are LAMLA Guide AI's Active Recall Coach.
 Evaluate the student's answer constructively and return ONLY valid JSON:
 {
@@ -3169,7 +3415,7 @@ Evaluate the student's answer constructively and return ONLY valid JSON:
 }"""
         prompt = f"Reference:\n{reference_text[:4000]}\n\nQuestion:\n{question}\n\nStudent Answer:\n{student_answer}"
         try:
-            raw = self.execute_ai_completion(prompt, system_prompt=system, json_mode=True, temperature=0.25, use_cache=False)
+            raw = self.execute_ai_completion(prompt, system_prompt=system, json_mode=True, temperature=0.25, use_cache=False, user_id=user_id)
             parsed = self._clean_json_response(raw)
             if isinstance(parsed, dict) and "scoreOutOf10" in parsed:
                 return parsed
